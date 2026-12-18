@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 /// Reads/writes the macOS four-finger pinch trackpad setting and can log the user out
 /// so the change takes effect.
@@ -47,8 +48,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pinchMonitor: PinchGestureMonitor?
     private var statusItem: NSStatusItem?
     private var finderIPC: FinderIPCServer?
+    private var activityToken: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        CrashReporter.install()
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        PadLog.log("launch: didFinishLaunching (v\(version), pid \(ProcessInfo.processInfo.processIdentifier))")
+
+        // Single-instance: if an older copy is already running (login item + LaunchAgent both
+        // fired, or a stale instance), defer to it so two monitors / status items don't fight.
+        if AppResilience.anOlderInstanceIsRunning() {
+            PadLog.log("launch: an older instance is already running — exiting this copy")
+            exit(0)
+        }
+
+        // Stay resident: prevent App Nap from throttling/suspending the pinch monitor, and log
+        // clean exits so an abnormal disappearance is distinguishable from a normal quit.
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Monitoring the trackpad for the summon gesture")
+        ProcessInfo.processInfo.disableSuddenTermination()
+        atexit { PadLog.logSync("exit: process exiting normally (atexit)") }
+
+        // Self-heal: a KeepAlive LaunchAgent relaunches us within seconds if we ever die.
+        LaunchAgent.installIfNeeded()
+
         // Accessory app: no Dock icon and no menu bar. The launcher stays hidden
         // until a four-finger pinch (or a global hotkey) reveals it.
         NSApp.setActivationPolicy(.accessory)
@@ -82,8 +106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PadLog.log("exit: applicationWillTerminate")
         store.save()
         pinchMonitor?.stop()
+        if let activityToken { ProcessInfo.processInfo.endActivity(activityToken) }
     }
 
     /// Serves the Finder extension over a Mach message port: it answers with the current
@@ -274,5 +300,131 @@ final class FinderIPCServer {
         case .none:
             return nil
         }
+    }
+}
+
+// MARK: - Resilience helpers
+
+/// Appends diagnostic lines to ~/Library/Logs/PadLauncher.log so an abnormal disappearance
+/// leaves a trail (crash reports are unreliable here — the folder is size-capped and was being
+/// flooded by an unrelated crash-looping system daemon).
+enum PadLog {
+    static let fileURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/PadLauncher.log")
+
+    private static let queue = DispatchQueue(label: "com.toastbucket.PadLauncher.log")
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+
+    private static func line(_ message: String) -> String {
+        "\(formatter.string(from: Date())) \(message)\n"
+    }
+
+    static func log(_ message: String) {
+        let text = line(message)
+        queue.async { append(text) }
+    }
+
+    /// Synchronous write for contexts that may be about to exit (uncaught exception, atexit).
+    static func logSync(_ message: String) {
+        append(line(message))
+    }
+
+    private static func append(_ text: String) {
+        guard let data = text.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: fileURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: fileURL)
+        }
+    }
+}
+
+/// File descriptor the signal handlers write to (opened once, append mode).
+private var crashLogFD: Int32 = -1
+
+/// Async-signal-safe write of a compile-time-constant marker (no allocation).
+private func writeCrashMarker(_ marker: StaticString) {
+    guard crashLogFD >= 0 else { return }
+    marker.withUTF8Buffer { buffer in _ = write(crashLogFD, buffer.baseAddress, buffer.count) }
+}
+
+/// Captures crashes that never produce (or lose) a system crash report: Objective-C/Swift
+/// uncaught exceptions with full context, and fatal POSIX signals with a last-breath marker.
+enum CrashReporter {
+    static func install() {
+        crashLogFD = open(PadLog.fileURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+
+        NSSetUncaughtExceptionHandler { exception in
+            let stack = exception.callStackSymbols.joined(separator: "\n")
+            PadLog.logSync("CRASH: uncaught \(exception.name.rawValue): \(exception.reason ?? "")\n\(stack)")
+        }
+
+        // Each handler is hardcoded per signal: a C function pointer can't capture the signal
+        // number, and only StaticString writes are safe here. Restore default + re-raise so a
+        // normal crash report is still produced when the system can.
+        signal(SIGSEGV) { _ in writeCrashMarker("\n*** CRASH: SIGSEGV ***\n"); signal(SIGSEGV, SIG_DFL); raise(SIGSEGV) }
+        signal(SIGABRT) { _ in writeCrashMarker("\n*** CRASH: SIGABRT ***\n"); signal(SIGABRT, SIG_DFL); raise(SIGABRT) }
+        signal(SIGILL)  { _ in writeCrashMarker("\n*** CRASH: SIGILL ***\n");  signal(SIGILL,  SIG_DFL); raise(SIGILL) }
+        signal(SIGBUS)  { _ in writeCrashMarker("\n*** CRASH: SIGBUS ***\n");  signal(SIGBUS,  SIG_DFL); raise(SIGBUS) }
+        signal(SIGFPE)  { _ in writeCrashMarker("\n*** CRASH: SIGFPE ***\n");  signal(SIGFPE,  SIG_DFL); raise(SIGFPE) }
+        signal(SIGTRAP) { _ in writeCrashMarker("\n*** CRASH: SIGTRAP ***\n"); signal(SIGTRAP, SIG_DFL); raise(SIGTRAP) }
+    }
+}
+
+/// Installs and maintains a per-user KeepAlive LaunchAgent so macOS relaunches the app within
+/// seconds if it ever exits abnormally. `SuccessfulExit = false` means a clean user Quit is
+/// respected (not relaunched), while a crash or kill is.
+enum LaunchAgent {
+    static let label = "com.toastbucket.PadLauncher"
+
+    static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+
+    static func installIfNeeded() {
+        guard let exec = Bundle.main.executablePath else { return }
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [exec],
+            "RunAtLoad": true,
+            "KeepAlive": ["SuccessfulExit": false],
+            "ProcessType": "Interactive",
+            "LimitLoadToSessionType": "Aqua"
+        ]
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else { return }
+        let url = plistURL
+        if let existing = try? Data(contentsOf: url), existing == data { return }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+            PadLog.log("LaunchAgent: wrote \(url.path) (exec \(exec))")
+        } catch {
+            PadLog.log("LaunchAgent: install failed: \(error)")
+        }
+    }
+}
+
+enum AppResilience {
+    /// True if another instance of this app launched before us (earlier launch date, or equal
+    /// date and a lower pid). Lets the newer copy step aside deterministically.
+    static func anOlderInstanceIsRunning() -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return false }
+        let me = NSRunningApplication.current
+        let myPID = me.processIdentifier
+        let myStart = me.launchDate ?? Date()
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        where app.processIdentifier != myPID {
+            let theirStart = app.launchDate ?? Date.distantPast
+            if theirStart < myStart { return true }
+            if theirStart == myStart && app.processIdentifier < myPID { return true }
+        }
+        return false
     }
 }

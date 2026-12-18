@@ -85,6 +85,7 @@ final class PinchGestureMonitor {
     private var unregisterFn: MTUnregisterFn?
     private var devices: [MTDeviceRef] = []
     private var rearmObservers: [NSObjectProtocol] = []
+    private var rearmTimer: Timer?
 
     // Detection state — only touched on the MultitouchSupport callback thread.
     private var tracking = false
@@ -112,26 +113,48 @@ final class PinchGestureMonitor {
 
         registerDevices()
         observeWakeEvents()
+
+        // Safety net: periodically re-arm so a silently-dead multitouch stack (from a missed
+        // wake event, a trackpad reconnect, etc.) recovers on its own within a couple of
+        // minutes instead of leaving the pinch a permanent null op.
+        let timer = Timer(timeInterval: 120, repeats: true) { [weak self] _ in
+            self?.rearm()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        rearmTimer = timer
     }
 
-    /// Enumerates the current multitouch devices and starts delivering contact frames.
+    /// Enumerates the current multitouch devices and (re)starts contact-frame delivery.
+    ///
+    /// Idempotent and safe to call repeatedly: a device already in `devices` is only
+    /// re-started (so delivery resumes after sleep), never re-registered; a genuinely new
+    /// device is registered and started. Stale handles are never stopped/unregistered here —
+    /// calling MultitouchSupport on a pointer the system has freed is a use-after-free — so
+    /// vanished devices are simply dropped from future lists and left alone.
     private func registerDevices() {
         guard let register = registerFn, let start = startFn,
               let createList = symbol("MTDeviceCreateList", MTDeviceCreateListFn.self),
               let list = createList()?.takeRetainedValue() else {
-            NSLog("PinchGestureMonitor: no multitouch devices")
+            PadLog.log("PinchMonitor: no multitouch devices to register")
             return
         }
         PinchGestureMonitor.active = self
 
         let count = CFArrayGetCount(list)
+        var added = 0
         for index in 0..<count {
             guard let raw = CFArrayGetValueAtIndex(list, index) else { continue }
             let device = MTDeviceRef(mutating: raw)
-            register(device, pinchContactCallback)
-            start(device, 0)
-            devices.append(device)
+            if devices.contains(where: { $0 == device }) {
+                start(device, 0) // already registered — re-arm delivery in case sleep stopped it
+            } else {
+                register(device, pinchContactCallback)
+                start(device, 0)
+                devices.append(device)
+                added += 1
+            }
         }
+        if added > 0 { PadLog.log("PinchMonitor: registered \(added) new multitouch device(s)") }
     }
 
     private func unregisterDevices() {
@@ -144,12 +167,14 @@ final class PinchGestureMonitor {
     }
 
     /// Re-registers the trackpad after events that invalidate MultitouchSupport device
-    /// handles — sleep/wake, screen wake, fast user switch, trackpad reconnect. Without
-    /// this the raw contact callback silently stops and the pinch stays dead (the app
-    /// keeps running) until it's relaunched.
+    /// handles — sleep/wake, screen wake, fast user switch, trackpad reconnect — and on a
+    /// periodic timer as a catch-all. Without this the raw contact callback silently stops
+    /// and the pinch stays dead (the app keeps running) until it's relaunched.
+    ///
+    /// Re-arming only (re)starts delivery and registers any new device; it never tears down
+    /// existing registrations, so there are no stale MultitouchSupport pointers to touch.
     func rearm() {
         guard handle != nil else { return }
-        unregisterDevices()
         registerDevices()
     }
 
@@ -172,6 +197,9 @@ final class PinchGestureMonitor {
     }
 
     func stop() {
+        rearmTimer?.invalidate()
+        rearmTimer = nil
+
         let center = NSWorkspace.shared.notificationCenter
         for token in rearmObservers { center.removeObserver(token) }
         rearmObservers.removeAll()
