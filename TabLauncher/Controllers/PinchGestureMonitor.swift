@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit
 import QuartzCore
 
 // Global four-finger pinch-in detector built on the private MultitouchSupport
@@ -51,9 +52,10 @@ private typealias MTDeviceRef = UnsafeMutableRawPointer
 private typealias MTContactCallback = @convention(c) (MTDeviceRef?, UnsafeMutableRawPointer?, Int32, Double, Int32) -> Int32
 private typealias MTDeviceCreateListFn = @convention(c) () -> Unmanaged<CFArray>?
 private typealias MTRegisterFn = @convention(c) (MTDeviceRef?, MTContactCallback) -> Void
-private typealias MTStartFn = @convention(c) (MTDeviceRef?, Int32) -> Void
+private typealias MTStartFn = @convention(c) (MTDeviceRef?, Int32) -> Int32
 private typealias MTStopFn = @convention(c) (MTDeviceRef?) -> Void
 private typealias MTUnregisterFn = @convention(c) (MTDeviceRef?, MTContactCallback) -> Void
+private typealias MTGetServiceFn = @convention(c) (MTDeviceRef?) -> io_service_t
 
 // Non-capturing C callback: routes each contact frame to the active monitor.
 private let pinchContactCallback: MTContactCallback = { _, contacts, numFingers, timestamp, _ in
@@ -83,103 +85,173 @@ final class PinchGestureMonitor {
     private var startFn: MTStartFn?
     private var stopFn: MTStopFn?
     private var unregisterFn: MTUnregisterFn?
-    private var devices: [MTDeviceRef] = []
-    private var rearmObservers: [NSObjectProtocol] = []
-    private var rearmTimer: Timer?
+    private var createListFn: MTDeviceCreateListFn?
+    private var getServiceFn: MTGetServiceFn?
 
-    // Detection state — only touched on the MultitouchSupport callback thread.
+    // Registration state — main thread only.
+    //
+    // `MTDeviceCreateList` returns a *new* object for the same physical trackpad on every
+    // call, so pointers can't be used to recognise a device; the driver's IORegistry entry ID
+    // can. Every started device costs a thread and a driver connection, and the driver only
+    // feeds a limited number of listeners, so each one MUST be stopped before it's replaced.
+    private var deviceList: CFArray?            // owns the objects in `devices`
+    private var devices: [MTDeviceRef] = []
+    private var registeredIDs: Set<UInt64> = []
+    private var rearmObservers: [NSObjectProtocol] = []
+    private var healthTimer: Timer?
+    private var notificationPort: IONotificationPortRef?
+    private var matchIterators: [io_iterator_t] = []
+
+    // Detection state — written on MultitouchSupport callback threads, guarded by `lock`.
+    private let lock = NSLock()
     private var tracking = false
     private var referenceSpread: Float = 0
     private var lastFireTime: Double = 0
+    private var frameCount: UInt64 = 0
+    private var frameCountAtLastCheck: UInt64 = 0
 
     func start() {
         guard handle == nil else { return }
 
         guard let handle = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW) else {
-            NSLog("PinchGestureMonitor: failed to load MultitouchSupport")
+            PadLog.log("PinchMonitor: failed to load MultitouchSupport")
             return
         }
         self.handle = handle
 
-        guard let register = symbol("MTRegisterContactFrameCallback", MTRegisterFn.self),
-              let start = symbol("MTDeviceStart", MTStartFn.self) else {
-            NSLog("PinchGestureMonitor: missing MultitouchSupport symbols")
+        registerFn = symbol("MTRegisterContactFrameCallback", MTRegisterFn.self)
+        unregisterFn = symbol("MTUnregisterContactFrameCallback", MTUnregisterFn.self)
+        startFn = symbol("MTDeviceStart", MTStartFn.self)
+        stopFn = symbol("MTDeviceStop", MTStopFn.self)
+        createListFn = symbol("MTDeviceCreateList", MTDeviceCreateListFn.self)
+        getServiceFn = symbol("MTDeviceGetService", MTGetServiceFn.self)
+
+        // Without stop/unregister we'd leak a listener on each re-arm, so require them all.
+        guard registerFn != nil, unregisterFn != nil, startFn != nil, stopFn != nil, createListFn != nil else {
+            PadLog.log("PinchMonitor: missing MultitouchSupport symbols")
             return
         }
-        registerFn = register
-        startFn = start
-        stopFn = symbol("MTDeviceStop", MTStopFn.self)
-        unregisterFn = symbol("MTUnregisterContactFrameCallback", MTUnregisterFn.self)
 
-        registerDevices()
+        PinchGestureMonitor.active = self
+        registerDevices(reason: "start")
+        observeTrackpadConnections()
         observeWakeEvents()
 
-        // Safety net: periodically re-arm so a silently-dead multitouch stack (from a missed
-        // wake event, a trackpad reconnect, etc.) recovers on its own within a couple of
-        // minutes instead of leaving the pinch a permanent null op.
-        let timer = Timer(timeInterval: 120, repeats: true) { [weak self] _ in
-            self?.rearm()
-        }
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in self?.checkHealth() }
         RunLoop.main.add(timer, forMode: .common)
-        rearmTimer = timer
+        healthTimer = timer
     }
 
-    /// Enumerates the current multitouch devices and (re)starts contact-frame delivery.
-    ///
-    /// Idempotent and safe to call repeatedly: a device already in `devices` is only
-    /// re-started (so delivery resumes after sleep), never re-registered; a genuinely new
-    /// device is registered and started. Stale handles are never stopped/unregistered here —
-    /// calling MultitouchSupport on a pointer the system has freed is a use-after-free — so
-    /// vanished devices are simply dropped from future lists and left alone.
-    private func registerDevices() {
+    /// Replaces the current registrations with fresh ones for the trackpads present now.
+    private func registerDevices(reason: String) {
+        unregisterDevices()
         guard let register = registerFn, let start = startFn,
-              let createList = symbol("MTDeviceCreateList", MTDeviceCreateListFn.self),
-              let list = createList()?.takeRetainedValue() else {
-            PadLog.log("PinchMonitor: no multitouch devices to register")
+              let list = createListFn?()?.takeRetainedValue() else {
+            PadLog.log("PinchMonitor: no device list (\(reason))")
             return
         }
-        PinchGestureMonitor.active = self
 
-        let count = CFArrayGetCount(list)
-        var added = 0
-        for index in 0..<count {
+        deviceList = list
+        var failures = 0
+        for index in 0..<CFArrayGetCount(list) {
             guard let raw = CFArrayGetValueAtIndex(list, index) else { continue }
             let device = MTDeviceRef(mutating: raw)
-            if devices.contains(where: { $0 == device }) {
-                start(device, 0) // already registered — re-arm delivery in case sleep stopped it
-            } else {
-                register(device, pinchContactCallback)
-                start(device, 0)
-                devices.append(device)
-                added += 1
+            register(device, pinchContactCallback)
+            if start(device, 0) != 0 { failures += 1 }
+            devices.append(device)
+            if let service = getServiceFn?(device), let id = Self.registryID(of: service) {
+                registeredIDs.insert(id)
             }
         }
-        if added > 0 { PadLog.log("PinchMonitor: registered \(added) new multitouch device(s)") }
+        PadLog.log("PinchMonitor: listening to \(devices.count) trackpad(s) (\(reason))"
+                   + (failures > 0 ? ", \(failures) failed to start" : ""))
     }
 
     private func unregisterDevices() {
         for device in devices {
-            stopFn?(device)
             unregisterFn?(device, pinchContactCallback)
+            stopFn?(device)
         }
         devices.removeAll()
-        tracking = false
+        registeredIDs.removeAll()
+        deviceList = nil // releases the devices, only after they've been stopped
+        lock.withLock { tracking = false }
     }
 
-    /// Re-registers the trackpad after events that invalidate MultitouchSupport device
-    /// handles — sleep/wake, screen wake, fast user switch, trackpad reconnect — and on a
-    /// periodic timer as a catch-all. Without this the raw contact callback silently stops
-    /// and the pinch stays dead (the app keeps running) until it's relaunched.
-    ///
-    /// Re-arming only (re)starts delivery and registers any new device; it never tears down
-    /// existing registrations, so there are no stale MultitouchSupport pointers to touch.
-    func rearm() {
+    /// Re-registers the trackpad. Leak-free, so it's safe to call as often as needed.
+    func rearm(reason: String = "manual") {
         guard handle != nil else { return }
-        registerDevices()
+        registerDevices(reason: reason)
     }
 
-    /// On wake/session-activation, re-arm after a short delay so the multitouch stack has
-    /// re-enumerated the device before we register against it.
+    /// Catch-all for anything the notifications miss. Does nothing while all is well.
+    private func checkHealth() {
+        let present = Self.presentTrackpadIDs()
+        if present != registeredIDs {
+            rearm(reason: "trackpad set changed")
+            return
+        }
+        // The pointer moved but no contact frames arrived: either another pointing device is
+        // in use (re-arming is then harmless) or delivery silently stopped.
+        let frames = lock.withLock { frameCount }
+        let silent = frames == frameCountAtLastCheck
+        frameCountAtLastCheck = frames
+        let sinceMove = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
+        if silent, !present.isEmpty, sinceMove < 25 {
+            rearm(reason: "pointer moving but no trackpad frames")
+        }
+    }
+
+    private static func registryID(of service: io_service_t) -> UInt64? {
+        var id: UInt64 = 0
+        return IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS ? id : nil
+    }
+
+    private static func presentTrackpadIDs() -> Set<UInt64> {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleMultitouchDevice"), &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var ids: Set<UInt64> = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            if let id = registryID(of: service) { ids.insert(id) }
+            IOObjectRelease(service)
+        }
+        return ids
+    }
+
+    /// Asks the driver to tell us when a trackpad appears or goes away. A Bluetooth trackpad
+    /// often reconnects well after the wake notification, so wake alone isn't enough.
+    private func observeTrackpadConnections() {
+        guard notificationPort == nil, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        notificationPort = port
+        IONotificationPortSetDispatchQueue(port, .main)
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOServiceMatchingCallback = { context, iterator in
+            PinchGestureMonitor.drain(iterator) // required to re-arm the notification
+            guard let context else { return }
+            let monitor = Unmanaged<PinchGestureMonitor>.fromOpaque(context).takeUnretainedValue()
+            // Let the multitouch stack finish setting up before listening.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak monitor] in
+                guard let monitor, PinchGestureMonitor.presentTrackpadIDs() != monitor.registeredIDs else { return }
+                monitor.rearm(reason: "trackpad connected or disconnected")
+            }
+        }
+        for type in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+            var iterator: io_iterator_t = 0
+            if IOServiceAddMatchingNotification(port, type, IOServiceMatching("AppleMultitouchDevice"),
+                                                callback, context, &iterator) == KERN_SUCCESS {
+                Self.drain(iterator)
+                matchIterators.append(iterator)
+            }
+        }
+    }
+
+    private static func drain(_ iterator: io_iterator_t) {
+        while case let service = IOIteratorNext(iterator), service != 0 { IOObjectRelease(service) }
+    }
+
+    /// Re-arm after wake or session activation, once the multitouch stack has settled.
     private func observeWakeEvents() {
         guard rearmObservers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
@@ -190,28 +262,31 @@ final class PinchGestureMonitor {
         ]
         for name in names {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.rearm() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.rearm(reason: "wake") }
             }
             rearmObservers.append(token)
         }
     }
 
     func stop() {
-        rearmTimer?.invalidate()
-        rearmTimer = nil
+        healthTimer?.invalidate()
+        healthTimer = nil
 
         let center = NSWorkspace.shared.notificationCenter
         for token in rearmObservers { center.removeObserver(token) }
         rearmObservers.removeAll()
 
+        for iterator in matchIterators { IOObjectRelease(iterator) }
+        matchIterators.removeAll()
+        if let notificationPort { IONotificationPortDestroy(notificationPort) }
+        notificationPort = nil
+
         unregisterDevices()
         if PinchGestureMonitor.active === self {
             PinchGestureMonitor.active = nil
         }
-        if let handle {
-            dlclose(handle)
-            self.handle = nil
-        }
+        // The framework is deliberately left loaded: its threads may still be unwinding.
+        handle = nil
     }
 
     deinit {
@@ -223,8 +298,11 @@ final class PinchGestureMonitor {
         return unsafeBitCast(pointer, to: T.self)
     }
 
-    // Called on the MultitouchSupport background thread.
+    // Called on a MultitouchSupport background thread (one per trackpad).
     fileprivate func handleFrame(contacts: UnsafeMutableRawPointer?, numFingers: Int, timestamp: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        frameCount &+= 1
         guard numFingers == fingerCount, let contacts else {
             tracking = false
             return
@@ -263,6 +341,7 @@ final class PinchGestureMonitor {
         if referenceSpread - spread >= pinchInThreshold, timestamp - lastFireTime > cooldown {
             lastFireTime = timestamp
             tracking = false // require fingers to re-open before the next trigger
+            PadLog.log("PinchMonitor: pinch recognised")
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     self?.onPinch?()

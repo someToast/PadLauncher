@@ -12,6 +12,7 @@
 		1A0001010000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000010000000000000001 /* AppDelegate.swift */; };
 		1A0001020000000000000001 /* LauncherModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000020000000000000001 /* LauncherModels.swift */; };
 		1A0001030000000000000001 /* LauncherStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000030000000000000001 /* LauncherStore.swift */; };
+		1A0004010000000000000001 /* NetworkItems.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0004020000000000000001 /* NetworkItems.swift */; };
 		1A0001050000000000000001 /* FloatingLauncherController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000050000000000000001 /* FloatingLauncherController.swift */; };
 		1A0001060000000000000001 /* TabStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000060000000000000001 /* TabStripView.swift */; };
 		1A0001070000000000000001 /* LauncherPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000070000000000000001 /* LauncherPanelView.swift */; };
@@ -52,6 +53,7 @@
 		1A0000010000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		1A0000020000000000000001 /* LauncherModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LauncherModels.swift; sourceTree = "<group>"; };
 		1A0000030000000000000001 /* LauncherStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LauncherStore.swift; sourceTree = "<group>"; };
+		1A0004020000000000000001 /* NetworkItems.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkItems.swift; sourceTree = "<group>"; };
 		1A0000050000000000000001 /* FloatingLauncherController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingLauncherController.swift; sourceTree = "<group>"; };
 		1A0000060000000000000001 /* TabStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStripView.swift; sourceTree = "<group>"; };
 		1A0000070000000000000001 /* LauncherPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LauncherPanelView.swift; sourceTree = "<group>"; };
@@ -127,6 +129,7 @@
 			children = (
 				1A0000020000000000000001 /* LauncherModels.swift */,
 				1A0000030000000000000001 /* LauncherStore.swift */,
+				1A0004020000000000000001 /* NetworkItems.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -273,6 +276,7 @@
 				1A0001010000000000000001 /* AppDelegate.swift in Sources */,
 				1A0001020000000000000001 /* LauncherModels.swift in Sources */,
 				1A0001030000000000000001 /* LauncherStore.swift in Sources */,
+				1A0004010000000000000001 /* NetworkItems.swift in Sources */,
 				1A0001050000000000000001 /* FloatingLauncherController.swift in Sources */,
 				1A0000210000000000000001 /* PinchGestureMonitor.swift in Sources */,
 				1A0001060000000000000001 /* TabStripView.swift in Sources */,
@@ -363,7 +367,7 @@
 				CODE_SIGN_ENTITLEMENTS = TabLauncher/TabLauncher.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 11;
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -376,7 +380,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.8;
+				MARKETING_VERSION = 1.0.9;
 				PRODUCT_BUNDLE_IDENTIFIER = com.toastbucket.PadLauncher;
 				PRODUCT_NAME = "Pad Launcher";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -391,7 +395,7 @@
 				CODE_SIGN_ENTITLEMENTS = TabLauncher/TabLauncher.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 11;
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -404,7 +408,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.8;
+				MARKETING_VERSION = 1.0.9;
 				PRODUCT_BUNDLE_IDENTIFIER = com.toastbucket.PadLauncher;
 				PRODUCT_NAME = "Pad Launcher";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -417,7 +421,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = FinderExtension/FinderExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 11;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = FinderExtension/Info.plist;
@@ -426,7 +430,7 @@
 					"@executable_path/../../../../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.0.8;
+				MARKETING_VERSION = 1.0.9;
 				PRODUCT_BUNDLE_IDENTIFIER = com.toastbucket.PadLauncher.FinderExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -441,7 +445,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = FinderExtension/FinderExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 11;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = FinderExtension/Info.plist;
@@ -450,7 +454,7 @@
 					"@executable_path/../../../../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.0.8;
+				MARKETING_VERSION = 1.0.9;
 				PRODUCT_BUNDLE_IDENTIFIER = com.toastbucket.PadLauncher.FinderExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;

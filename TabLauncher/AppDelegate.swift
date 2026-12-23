@@ -97,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pinchMonitor = pinch
 
         startFinderIPC()
+        MainThreadWatchdog.start()
 
         // On first run, offer to free up the OS four-finger pinch (unless already done or
         // previously declined). Deferred so launch finishes before the modal appears.
@@ -374,6 +375,47 @@ enum CrashReporter {
         signal(SIGBUS)  { _ in writeCrashMarker("\n*** CRASH: SIGBUS ***\n");  signal(SIGBUS,  SIG_DFL); raise(SIGBUS) }
         signal(SIGFPE)  { _ in writeCrashMarker("\n*** CRASH: SIGFPE ***\n");  signal(SIGFPE,  SIG_DFL); raise(SIGFPE) }
         signal(SIGTRAP) { _ in writeCrashMarker("\n*** CRASH: SIGTRAP ***\n"); signal(SIGTRAP, SIG_DFL); raise(SIGTRAP) }
+    }
+}
+
+/// Logs when the main thread stops responding (menu bar item and launcher frozen) and for how
+/// long, so a frozen app can be told apart from a pinch that simply isn't being detected.
+enum MainThreadWatchdog {
+    private static let queue = DispatchQueue(label: "com.toastbucket.PadLauncher.watchdog", qos: .utility)
+    private static var timer: DispatchSourceTimer?
+    private static var pingSent: DispatchTime? // non-nil while a ping is unanswered
+    private static var reported = false
+
+    static func start() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(500))
+        timer.setEventHandler {
+            if let sent = pingSent {
+                if !reported, elapsed(since: sent) >= 2 {
+                    reported = true
+                    PadLog.log("Watchdog: main thread is not responding")
+                }
+                return
+            }
+            let sent = DispatchTime.now()
+            pingSent = sent
+            DispatchQueue.main.async {
+                queue.async {
+                    if reported {
+                        PadLog.log("Watchdog: main thread recovered after \(String(format: "%.1f", elapsed(since: sent)))s")
+                    }
+                    reported = false
+                    pingSent = nil
+                }
+            }
+        }
+        timer.resume()
+        self.timer = timer
+    }
+
+    // DispatchTime doesn't advance during system sleep, so sleeping isn't reported as a hang.
+    private static func elapsed(since start: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
     }
 }
 
