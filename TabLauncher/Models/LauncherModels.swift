@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 struct LauncherTab: Identifiable, Codable, Equatable {
     var id: UUID
@@ -117,6 +118,10 @@ extension LauncherItem {
     var icon: NSImage { LauncherMetadataCache.shared.icon(for: self) }
     var liveName: String? { LauncherMetadataCache.shared.liveName(for: self) }
     var exists: Bool { LauncherMetadataCache.shared.exists(for: self) }
+    /// Set when the item lives on a network share.
+    var networkLocation: NetworkLocation? { LauncherMetadataCache.shared.networkLocation(for: self) }
+    /// True for a network item whose share isn't mounted right now.
+    var isOffline: Bool { networkLocation != nil && LauncherMetadataCache.shared.mountPoint(for: self) == nil }
 
     /// What to show under the icon: a manual rename wins, otherwise the current filesystem
     /// name, otherwise the name captured when the item was added.
@@ -134,22 +139,84 @@ final class LauncherMetadataCache {
     private var existence: [UUID: Bool] = [:]
     private var liveNames: [UUID: String?] = [:]
     private var icons: [UUID: NSImage] = [:]
+    // Network items are never looked up on disk from the main thread: a server that has
+    // stopped responding would freeze the app.
+    private var networkLocations: [UUID: NetworkLocation?] = [:] // fixed per item, never cleared
+    private var mountPoints: [UUID: String?] = [:]
+    private var networkIcons: [UUID: NSImage] = [:] // kept so an unmounted item keeps its icon
+    private var iconLoads: Set<UUID> = []
+
+    static let networkItemsChanged = Notification.Name("LauncherNetworkItemsChanged")
+
+    init() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.invalidate()
+                NotificationCenter.default.post(name: Self.networkItemsChanged, object: nil)
+            }
+        }
+    }
 
     func invalidate() {
         resolvedURLs.removeAll()
         existence.removeAll()
         liveNames.removeAll()
         icons.removeAll()
+        mountPoints.removeAll()
+    }
+
+    func networkLocation(for item: LauncherItem) -> NetworkLocation? {
+        if let cached = networkLocations[item.id] { return cached }
+        let location = NetworkLocation(item: item)
+        networkLocations.updateValue(location, forKey: item.id)
+        return location
+    }
+
+    func mountPoint(for item: LauncherItem) -> String? {
+        if let cached = mountPoints[item.id] { return cached }
+        let mountPoint = networkLocation(for: item)?.mountPoint()
+        mountPoints.updateValue(mountPoint, forKey: item.id)
+        return mountPoint
+    }
+
+    /// The item's real icon once it has been read in the background, else a generic one.
+    private func networkIcon(for item: LauncherItem, at location: NetworkLocation) -> NSImage {
+        if let icon = networkIcons[item.id] { return icon }
+        if let mountPoint = mountPoint(for: item), iconLoads.insert(item.id).inserted {
+            let path = location.itemURL(mountedAt: mountPoint).path
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let icon = FileManager.default.fileExists(atPath: path) ? NSWorkspace.shared.icon(forFile: path) : nil
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.iconLoads.remove(item.id)
+                    guard let icon else { return }
+                    self.networkIcons[item.id] = icon
+                    NotificationCenter.default.post(name: Self.networkItemsChanged, object: nil)
+                }
+            }
+        }
+        switch item.kind {
+        case .folder: return NSWorkspace.shared.icon(for: .folder)
+        case .application: return NSWorkspace.shared.icon(for: .applicationBundle)
+        default: return NSWorkspace.shared.icon(for: UTType(filenameExtension: item.url.pathExtension) ?? .data)
+        }
     }
 
     func resolvedURL(for item: LauncherItem) -> URL {
         if let cached = resolvedURLs[item.id] { return cached }
-        let url = item.resolveBookmark()
+        let url: URL
+        if let location = networkLocation(for: item) {
+            url = mountPoint(for: item).map(location.itemURL(mountedAt:)) ?? item.url
+        } else {
+            url = item.resolveBookmark()
+        }
         resolvedURLs[item.id] = url
         return url
     }
 
     func exists(for item: LauncherItem) -> Bool {
+        if networkLocation(for: item) != nil { return true } // shown even when unmounted
         if let cached = existence[item.id] { return cached }
         let value = item.kind == .url ? true : FileManager.default.fileExists(atPath: resolvedURL(for: item).path)
         existence[item.id] = value
@@ -157,6 +224,7 @@ final class LauncherMetadataCache {
     }
 
     func icon(for item: LauncherItem) -> NSImage {
+        if let location = networkLocation(for: item) { return networkIcon(for: item, at: location) }
         if let cached = icons[item.id] { return cached }
         let image = item.kind == .url
             ? NSWorkspace.shared.icon(for: .url)
@@ -166,6 +234,7 @@ final class LauncherMetadataCache {
     }
 
     func liveName(for item: LauncherItem) -> String? {
+        if networkLocation(for: item) != nil { return nil }
         if let cached = liveNames[item.id] { return cached }
         let name = item.readLiveName()
         liveNames[item.id] = name

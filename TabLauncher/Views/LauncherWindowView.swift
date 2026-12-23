@@ -36,6 +36,9 @@ enum LauncherTheme {
     // Real macOS icons carry transparent padding inside their canvas, so the frame is
     // sized up from the mockup's 84 to keep the visible squircle near that size.
     static let iconSize: CGFloat = 104
+    static let networkBadgeSize: CGFloat = 34
+    /// Dimming for items on a share that isn't mounted.
+    static let offlineOpacity: Double = 0.45
     static let iconLabelSpacing: CGFloat = 12
     static let iconShadowRadius: CGFloat = 5.35
     static let iconShadowY: CGFloat = 6

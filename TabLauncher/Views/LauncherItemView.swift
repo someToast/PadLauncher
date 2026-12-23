@@ -7,6 +7,8 @@ struct LauncherItemView: View {
     let item: LauncherItem
     var foreground: Color = .white
     var selected: Bool = false
+    /// Changes when network state does, so SwiftUI redraws an otherwise unchanged item.
+    var networkRevision = 0
 
     var body: some View {
         VStack(spacing: LauncherTheme.iconLabelSpacing) {
@@ -16,6 +18,10 @@ struct LauncherItemView: View {
                 .frame(width: LauncherTheme.iconSize, height: LauncherTheme.iconSize)
                 // Drop shadow on the icon only — never the caption.
                 .shadow(color: .black.opacity(0.3), radius: LauncherTheme.iconShadowRadius, x: 0, y: LauncherTheme.iconShadowY)
+                .opacity(item.isOffline ? LauncherTheme.offlineOpacity : 1)
+                .overlay(alignment: .bottomTrailing) {
+                    if item.networkLocation != nil { networkBadge }
+                }
                 // A translucent plate behind the selected icon, filling the border ring.
                 .background {
                     if selected {
@@ -35,13 +41,26 @@ struct LauncherItemView: View {
             Text(item.displayName)
                 .font(.system(size: LauncherTheme.captionSize, weight: .regular))
                 .foregroundStyle(foreground)
+                .opacity(item.isOffline ? LauncherTheme.offlineOpacity : 1)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity)
                 .frame(height: LauncherTheme.captionHeight, alignment: .top)
         }
         .frame(maxWidth: .infinity, alignment: .top)
-        .help(item.displayName)
+        .help(item.isOffline ? "\(item.displayName) (not connected; click to connect)" : item.displayName)
+    }
+
+    /// Marks items on a network share. Never dimmed, so it stays readable when offline.
+    private var networkBadge: some View {
+        Image(systemName: "network")
+            .font(.system(size: LauncherTheme.networkBadgeSize * 0.62, weight: .medium))
+            .foregroundStyle(Color(white: 0.2))
+            .frame(width: LauncherTheme.networkBadgeSize, height: LauncherTheme.networkBadgeSize)
+            .background(Circle().fill(.white))
+            .compositingGroup() // shadow the badge as a whole, not the symbol inside it
+            .shadow(color: .black.opacity(0.3), radius: 2, x: 0, y: 1)
+            .accessibilityLabel("Network item")
     }
 }
 

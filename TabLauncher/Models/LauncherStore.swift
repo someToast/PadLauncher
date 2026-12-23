@@ -288,7 +288,20 @@ final class LauncherStore: ObservableObject {
     func open(_ item: LauncherItem) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        NSWorkspace.shared.open(item.resolvedURL, configuration: configuration)
+        locate(item) { NSWorkspace.shared.open($0, configuration: configuration) }
+    }
+
+    func reveal(_ item: LauncherItem) {
+        locate(item) { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    }
+
+    /// Finds the item, first mounting its network share if it's on one.
+    private func locate(_ item: LauncherItem, then action: @escaping @MainActor (URL) -> Void) {
+        if let location = item.networkLocation {
+            NetworkItemOpener.locate(item, at: location, then: action)
+        } else {
+            action(item.resolvedURL)
+        }
     }
 
     func save() {

@@ -21,6 +21,8 @@ struct LauncherPanelView: View {
     /// anchor→target range onto this base, so re-extending resizes only the range and never
     /// drops items that were selected some other way (⌘-click, marquee). Nil = not in a run.
     @State private var shiftBase: Set<LauncherItem.ID>?
+    /// Bumped when a share mounts or unmounts, or a network icon loads, to redraw the icons.
+    @State private var networkRevision = 0
 
     private var currentTab: LauncherTab {
         store.tabs.first(where: { $0.id == tab.id }) ?? tab
@@ -57,6 +59,9 @@ struct LauncherPanelView: View {
                     Divider()
                     Button("Flip tab colors") { withAnimation(LauncherTheme.motion) { store.flipTabColors() } }
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: LauncherMetadataCache.networkItemsChanged)) { _ in
+                networkRevision += 1
             }
             .coordinateSpace(name: Self.gridSpace)
             .onPreferenceChange(ScrollTopKey.self) { scrollTop = $0 }
@@ -135,7 +140,8 @@ struct LauncherPanelView: View {
     }
 
     @ViewBuilder private func itemCell(_ item: LauncherItem) -> some View {
-        LauncherItemView(item: item, foreground: foreground, selected: selection.selectedItemIDs.contains(item.id))
+        LauncherItemView(item: item, foreground: foreground, selected: selection.selectedItemIDs.contains(item.id),
+                         networkRevision: networkRevision)
             .opacity(selection.draggingItemIDs.contains(item.id) ? 0.45 : 1)
             .overlay(
                 ItemInteractionView(
@@ -143,7 +149,7 @@ struct LauncherPanelView: View {
                     groupCount: selection.selectedItemIDs.contains(item.id) ? selection.selectedItemIDs.count : 1,
                     onOpen: { handleClick(item) },
                     onRename: { rename(item) },
-                    onReveal: { NSWorkspace.shared.activateFileViewerSelecting([item.resolvedURL]) },
+                    onReveal: { store.reveal(item) },
                     onRemove: { store.remove(itemID: item.id, from: currentTab.id) },
                     onDragStart: { beginDrag(of: item) },
                     onDragEnd: { outside in endDrag(outside: outside) }
